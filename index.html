@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>XP Messenger</title>
+<style>
+body { background:#008080; font-family:Tahoma; }
+.window { width:650px; margin:40px auto; background:#c0c0c0; border:3px solid black; }
+.titlebar { background:linear-gradient(#000080,#1084d0); color:white; padding:6px; display:flex; justify-content:space-between; font-weight:bold; }
+.hidden { display:none; }
+.panel { padding:10px; }
+input { width:100%; margin:5px 0; padding:5px; }
+button { margin:3px; padding:5px; }
+#chat, #dmChat { height:180px; overflow:auto; background:white; border:2px inset gray; padding:5px; }
+#friends { height:120px; overflow:auto; background:#eee; border:2px inset gray; margin-bottom:5px; }
+.row { display:flex; gap:6px; }
+.col { flex:1; }
+.small { font-size:12px; color:#333; }
+</style>
+</head>
+<body>
+
+<div id="authScreen" class="window">
+  <div class="titlebar">XP Messenger Login</div>
+  <div class="panel">
+    <input id="displayName" placeholder="Display Name (optional)">
+    <input id="email" placeholder="Email">
+    <input id="password" type="password" placeholder="Password">
+    <div class="row">
+      <button id="signupBtn" type="button">Sign Up</button>
+      <button id="loginBtn" type="button">Login</button>
+    </div>
+    <div id="authStatus" class="small"></div>
+  </div>
+</div>
+
+<div id="appScreen" class="window hidden">
+  <div class="titlebar">XP Messenger</div>
+  <div class="panel row">
+    <div class="col">
+      <div id="friends"></div>
+      <input id="addFriend" placeholder="Add friend by email">
+      <button id="addFriendBtn" type="button">Add Friend</button>
+      <div class="small">Click a friend to open DM</div>
+    </div>
+    <div class="col">
+      <b>Global Chat</b>
+      <div id="chat"></div>
+      <div class="row">
+        <input id="msgInput" placeholder="Type message">
+        <button id="sendGlobalBtn" type="button">Send</button>
+      </div>
+    </div>
+  </div>
+  <div class="panel">
+    <b>Direct Messages</b> (<span id="dmWith">none</span>)
+    <div id="dmChat"></div>
+    <div class="row">
+      <input id="dmInput" placeholder="Type DM">
+      <button id="sendDmBtn" type="button">Send DM</button>
+    </div>
+  </div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.0/firebase-database-compat.js"></script>
+
+<script>
+// ===== PUT YOUR CONFIG =====
+const firebaseConfig = {
+  apiKey: "AIzaSyBR6spmyp8u7lbSmtz8E2dsUDJ_OHg1rC4",
+  authDomain: "xp-messenger-55b52.firebaseapp.com",
+  databaseURL: "https://xp-messenger-55b52-default-rtdb.firebaseio.com",
+  projectId: "xp-messenger-55b52",
+  storageBucket: "xp-messenger-55b52.firebasestorage.app",
+  messagingSenderId: "335661585141",
+  appId: "1:335661585141:web:b7bc580d8a7d545404ebbc"
+};
+
+firebase.initializeApp(firebaseConfig);
+const auth = firebase.auth();
+const db = firebase.database();
+
+// ===== DOM =====
+const authScreen = document.getElementById('authScreen');
+const appScreen = document.getElementById('appScreen');
+const authStatus = document.getElementById('authStatus');
+
+const displayNameEl = document.getElementById('displayName');
+const emailEl = document.getElementById('email');
+const passwordEl = document.getElementById('password');
+
+const friendsDiv = document.getElementById('friends');
+const addFriendInput = document.getElementById('addFriend');
+const chatDiv = document.getElementById('chat');
+const msgInput = document.getElementById('msgInput');
+
+const dmChatDiv = document.getElementById('dmChat');
+const dmInput = document.getElementById('dmInput');
+const dmWithSpan = document.getElementById('dmWith');
+
+// ===== STATE =====
+let currentUser = null;
+let currentDM = null; // { uid, email, name }
+let dmUnsub = null;
+
+function setStatus(msg){ authStatus.textContent = msg || ''; }
+
+// ===== AUTH (FIXED) =====
+document.getElementById('signupBtn').addEventListener('click', async () => {
+  try {
+    const email = (emailEl.value||'').trim();
+    const pass = passwordEl.value || '';
+    if(!email || !pass) { setStatus('Enter email & password'); return; }
+    const name = (displayNameEl.value||'').trim() || email.split('@')[0];
+
+    const cred = await auth.createUserWithEmailAndPassword(email, pass);
+    await cred.user.updateProfile({ displayName: name });
+
+    await db.ref('users/'+cred.user.uid).set({
+      name,
+      email
+    });
+
+    setStatus('Account created! You are now logged in.');
+  } catch(e){ setStatus(e.message); console.error(e); }
+});
+
+document.getElementById('loginBtn').addEventListener('click', async () => {
+  try {
+    const email = (emailEl.value||'').trim();
+    const pass = passwordEl.value || '';
+    if(!email || !pass) { setStatus('Enter email & password'); return; }
+    await auth.signInWithEmailAndPassword(email, pass);
+    setStatus('Logged in!');
+  } catch(e){ setStatus(e.message); console.error(e); }
+});
+
+// ===== APP LOAD =====
+auth.onAuthStateChanged(user=>{
+  if(user){
+    currentUser = user;
+    authScreen.classList.add('hidden');
+    appScreen.classList.remove('hidden');
+    startPresence();
+    loadFriends();
+    loadGlobalMessages();
+  } else {
+    currentUser = null;
+    authScreen.classList.remove('hidden');
+    appScreen.classList.add('hidden');
+  }
+});
+
+// ===== PRESENCE =====
+function startPresence(){
+  const ref = db.ref('presence/'+currentUser.uid);
+  ref.set({ online:true, ts: Date.now(), email: currentUser.email, name: currentUser.displayName||currentUser.email });
+  ref.onDisconnect().remove();
+}
+
+// ===== GLOBAL CHAT =====
+document.getElementById('sendGlobalBtn').addEventListener('click', sendGlobal);
+msgInput.addEventListener('keypress', e=>{ if(e.key==='Enter') sendGlobal(); });
+
+function sendGlobal(){
+  const msg = (msgInput.value||'').trim();
+  if(!msg || !currentUser) return;
+  db.ref('messages').push({
+    uid: currentUser.uid,
+    user: currentUser.displayName || currentUser.email,
+    text: msg,
+    ts: Date.now()
+  });
+  msgInput.value='';
+}
+
+function loadGlobalMessages(){
+  chatDiv.innerHTML='';
+  db.ref('messages').limitToLast(200).on('child_added', snap=>{
+    const d = snap.val();
+    const div = document.createElement('div');
+    div.textContent = (d.user||'user')+': '+(d.text||'');
+    chatDiv.appendChild(div);
+    chatDiv.scrollTop = chatDiv.scrollHeight;
+  });
+}
+
+// ===== FRIENDS =====
+document.getElementById('addFriendBtn').addEventListener('click', addFriend);
+
+async function addFriend(){
+  const email = (addFriendInput.value||'').trim();
+  if(!email) return;
+  // find user by email
+  const snap = await db.ref('users').orderByChild('email').equalTo(email).once('value');
+  if(!snap.exists()) { alert('User not found'); return; }
+  let friend = null;
+  snap.forEach(c=>{ friend = { uid: c.key, ...c.val() }; });
+  if(!friend) return;
+  await db.ref('friends/'+currentUser.uid+'/'+friend.uid).set({
+    email: friend.email,
+    name: friend.name
+  });
+  addFriendInput.value='';
+}
+
+function loadFriends(){
+  db.ref('friends/'+currentUser.uid).on('value', snap=>{
+    friendsDiv.innerHTML = '<b>Friends:</b><br>';
+    snap.forEach(c=>{
+      const f = { uid: c.key, ...c.val() };
+      const div = document.createElement('div');
+      div.textContent = f.name + ' ('+f.email+')';
+      div.style.cursor='pointer';
+      div.onclick = ()=> openDM(f);
+      friendsDiv.appendChild(div);
+    });
+  });
+}
+
+// ===== DMs =====
+function dmKey(uid1, uid2){ return [uid1, uid2].sort().join('_'); }
+
+function openDM(friend){
+  currentDM = friend;
+  dmWithSpan.textContent = friend.name || friend.email;
+  dmChatDiv.innerHTML='';
+  if(dmUnsub) dmUnsub();
+  const key = dmKey(currentUser.uid, friend.uid);
+  const ref = db.ref('dms/'+key);
+  const cb = ref.limitToLast(200).on('child_added', snap=>{
+    const d = snap.val();
+    const div = document.createElement('div');
+    const who = d.uid === currentUser.uid ? 'Me' : (friend.name||friend.email);
+    div.textContent = who+': '+d.text;
+    dmChatDiv.appendChild(div);
+    dmChatDiv.scrollTop = dmChatDiv.scrollHeight;
+  });
+  dmUnsub = ()=> ref.off('child_added', cb);
+}
+
+document.getElementById('sendDmBtn').addEventListener('click', sendDM);
+dmInput.addEventListener('keypress', e=>{ if(e.key==='Enter') sendDM(); });
+
+function sendDM(){
+  if(!currentDM) { alert('Select a friend first'); return; }
+  const text = (dmInput.value||'').trim();
+  if(!text) return;
+  const key = dmKey(currentUser.uid, currentDM.uid);
+  db.ref('dms/'+key).push({
+    uid: currentUser.uid,
+    text,
+    ts: Date.now()
+  });
+  dmInput.value='';
+}
+</script>
+
+</body>
+</html>
